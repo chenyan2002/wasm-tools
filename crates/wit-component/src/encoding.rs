@@ -684,11 +684,45 @@ impl<'a> EncodingState<'a> {
     }
 
     fn alias_instance_type_export(&mut self, interface: InterfaceId, id: TypeId) -> u32 {
-        let ty = &self.info.encoder.metadata.resolve.types[id];
+        let resolve = &self.info.encoder.metadata.resolve;
+        let ty = &resolve.types[id];
         let name = ty.name.as_ref().expect("type must have a name");
-        let instance = self.instances[&interface];
+        let instance = match self.instances.get(&interface) {
+            Some(instance) => *instance,
+            None => return self.alias_guest_type(interface, id),
+        };
         self.component
             .alias_export(instance, name, ComponentExportKind::Type)
+    }
+
+    /// Hole mode: a type of a child's world `G`, named by a `future` or
+    /// `stream` of one of the child's functions. It's from an import `G`
+    /// passes through, which is one of the donut's imports, possibly `use`d
+    /// by one of `G`'s exports.
+    fn alias_guest_type(&mut self, interface: InterfaceId, id: TypeId) -> u32 {
+        let resolve = &self.info.encoder.metadata.resolve;
+        if let TypeDefKind::Type(Type::Id(aliased)) = resolve.types[id].kind {
+            if let TypeOwner::Interface(owner) = resolve.types[aliased].owner {
+                return self.alias_instance_type_export(owner, aliased);
+            }
+        }
+        let ours = self.info.donut.as_ref().and_then(|d| {
+            let import = resolve.id_of(interface)?;
+            d.children
+                .iter()
+                .find_map(|c| c.guest_imports.get(&import))
+                .copied()
+        });
+        match ours {
+            Some(ours) if ours != interface && self.instances.contains_key(&ours) => {
+                self.alias_instance_type_export(ours, id)
+            }
+            _ => panic!(
+                "no instance for `{}`, which defines type `{}`",
+                resolve.id_of(interface).unwrap_or_default(),
+                resolve.types[id].name.as_deref().unwrap_or("?")
+            ),
+        }
     }
 
     fn encode_core_instantiation(
@@ -1680,7 +1714,12 @@ impl<'a> EncodingState<'a> {
             // Hole mode: lower a child's export with the main module's
             // memory and `realloc`. Only possible after the child has been
             // instantiated, when it's linked.
-            ShimKind::GuestExportFunc { child, key, func } => {
+            ShimKind::GuestExportFunc {
+                child,
+                key,
+                func,
+                abi: _,
+            } => {
                 let instance = self.child_exports[&(*child, (*key).clone())];
                 let func_index =
                     self.component
@@ -2110,14 +2149,17 @@ impl<'a> EncodingState<'a> {
             // Hole mode: children's exports always go through the shim
             // table, which is filled in once each child has been
             // instantiated.
-            Import::GuestExportFunc(child, key, _, func) => Ok(self.materialize_shim_import(
-                shims,
-                &ShimKind::GuestExportFunc {
-                    child: *child,
-                    key,
-                    func,
-                },
-            )),
+            Import::GuestExportFunc(child, key, _, func, abi) => {
+                Ok(self.materialize_shim_import(
+                    shims,
+                    &ShimKind::GuestExportFunc {
+                        child: *child,
+                        key,
+                        func,
+                        abi: *abi,
+                    },
+                ))
+            }
             Import::GuestResourceDrop(child, key, resource) => Ok(self.materialize_shim_import(
                 shims,
                 &ShimKind::GuestResourceDrop {
@@ -2859,6 +2901,9 @@ enum ShimKind<'a> {
         key: &'a WorldKey,
         /// The WIT name of the function.
         func: &'a str,
+        /// Lowered synchronously or with `async` (in `RequiredOptions`): part
+        /// of the key, since a function can be lowered both ways.
+        abi: AbiVariant,
     },
     /// Hole mode: `resource.drop` for a resource defined by a child. This is
     /// filled in when the child is linked, as the resource type only exists
@@ -3464,24 +3509,20 @@ impl<'a> Shims<'a> {
         let resolve = &world.encoder.metadata.resolve;
         for (_, _, import) in world.info.imports.imports() {
             match import {
-                Import::GuestExportFunc(child, key, id, func) => {
+                Import::GuestExportFunc(child, key, id, func, abi) => {
                     let exports_world = donut.children[*child].guest_exports_world;
                     let func = &resolve.interfaces[*id].functions[func.as_str()];
                     self.push(Shim {
                         name: self.shims.len().to_string(),
                         debug_name: format!("{}-export-{}", donut.children[*child].name, func.name),
-                        options: RequiredOptions::for_import(
-                            resolve,
-                            exports_world,
-                            func,
-                            AbiVariant::GuestImport,
-                        ),
+                        options: RequiredOptions::for_import(resolve, exports_world, func, *abi),
                         kind: ShimKind::GuestExportFunc {
                             child: *child,
                             key,
                             func: &func.name,
+                            abi: *abi,
                         },
-                        sig: resolve.wasm_signature(exports_world, AbiVariant::GuestImport, func),
+                        sig: resolve.wasm_signature(exports_world, *abi, func),
                     });
                 }
                 Import::GuestResourceDrop(child, key, resource) => {

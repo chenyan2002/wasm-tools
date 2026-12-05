@@ -12,7 +12,8 @@ use wasmparser::{
     Validator, WasmFeatures, types::TypesRef,
 };
 use wit_parser::{
-    Function, InterfaceId, PackageName, Resolve, Type, TypeDefKind, TypeId, World, WorldId,
+    Function, InterfaceId, PackageName, Resolve, Type, TypeDefKind, TypeId, TypeOwner, World,
+    WorldId,
     WorldItem, WorldKey,
     abi::{AbiVariant, WasmSignature, WasmType},
 };
@@ -354,8 +355,10 @@ pub enum Import {
     ///
     /// The `usize` is the child's index, the `WorldKey` and `InterfaceId`
     /// identify the child's exported interface (an import of its importized
-    /// world) and `String` is the WIT name of the function.
-    GuestExportFunc(usize, WorldKey, InterfaceId, String),
+    /// world), `String` is the WIT name of the function, and the
+    /// `AbiVariant` says whether it's lowered synchronously or with
+    /// `async` (`[async-lower]`).
+    GuestExportFunc(usize, WorldKey, InterfaceId, String, AbiVariant),
 
     /// Hole mode: `resource.drop` of a resource defined by a child (by its
     /// index), imported via the child's `guest-<child>:…` copy of the
@@ -811,16 +814,16 @@ impl ImportMap {
         }
         let interface = &resolve.interfaces[id];
 
-        if let Some(func) = interface.functions.get(name) {
-            validate_func(
-                resolve,
-                world_id,
-                ty,
-                func,
-                AbiVariant::GuestImport,
-                self.index_type,
-            )?;
-            return Ok(Import::GuestExportFunc(child, key, id, func.name.clone()));
+        let (func_name, abi) = LEGACY.interface_function_name_and_abi(name);
+        if let Some(func) = interface.functions.get(func_name) {
+            validate_func(resolve, world_id, ty, func, abi, self.index_type)?;
+            return Ok(Import::GuestExportFunc(
+                child,
+                key,
+                id,
+                func.name.clone(),
+                abi,
+            ));
         }
 
         if let Some(resource) = name.strip_prefix("[resource-drop]") {
@@ -832,9 +835,44 @@ impl ImportMap {
             }
         }
 
+        // `future`/`stream` intrinsics for the types in the child's
+        // functions. These are typed in `G`, as imports. That's right for
+        // the host's resources (passthrough imports, which are the donut's
+        // own imports), but not yet for the donut's virtual resources or
+        // the child's own, which aren't imports of the donut.
+        if let Some(import) = self.maybe_classify_wit_intrinsic(
+            name,
+            Some((key.clone(), id)),
+            encoder,
+            ty,
+            true,
+            LEGACY,
+        )? {
+            if let Some(info) = import_payload_info(&import) {
+                for (resource, owner) in payload_resources(resolve, info) {
+                    let owner = resolve.id_of(owner).unwrap_or_default();
+                    let whose = if child_info.virtualized.contains_key(&owner) {
+                        "virtualized"
+                    } else if child_info.exports.contains_key(&owner) {
+                        "defined by the child"
+                    } else {
+                        continue;
+                    };
+                    bail!(
+                        "`{name}` from child `{}`'s export `{module}`: `future` and \
+                         `stream` payloads containing resource `{resource}` of `{owner}`, \
+                         which is {whose}, aren't supported in components with holes yet",
+                        child_info.name
+                    );
+                }
+                return Ok(import);
+            }
+        }
+
         bail!(
             "unsupported import `{name}` from child `{}`'s export `{module}`: \
-             expected a function or `[resource-drop]` of a resource the child defines",
+             expected a function, a `future`/`stream` intrinsic, or `[resource-drop]` \
+             of a resource the child defines",
             child_info.name
         )
     }
@@ -3120,4 +3158,48 @@ fn get_function<'a>(
         bail!("no export `{name}` found");
     };
     Ok(function)
+}
+
+/// The payload a `future`/`stream` intrinsic refers to, if `import` is one.
+fn import_payload_info(import: &Import) -> Option<&PayloadInfo> {
+    match import {
+        Import::FutureNew(info)
+        | Import::FutureForward(info)
+        | Import::FutureDropWritable(info)
+        | Import::FutureDropReadable(info)
+        | Import::StreamNew(info)
+        | Import::StreamForward(info)
+        | Import::StreamDropWritable(info)
+        | Import::StreamDropReadable(info)
+        | Import::FutureWrite { info, .. }
+        | Import::FutureRead { info, .. }
+        | Import::FutureCancelWrite { info, .. }
+        | Import::FutureCancelRead { info, .. }
+        | Import::StreamWrite { info, .. }
+        | Import::StreamRead { info, .. }
+        | Import::StreamCancelWrite { info, .. }
+        | Import::StreamCancelRead { info, .. } => Some(info),
+        _ => None,
+    }
+}
+
+/// The resources a `future`/`stream` payload mentions, with the interfaces
+/// that define them.
+fn payload_resources(resolve: &Resolve, info: &PayloadInfo) -> Vec<(String, InterfaceId)> {
+    let PayloadType::Type { id, .. } = info.ty else {
+        return Vec::new();
+    };
+    let mut live = wit_parser::LiveTypes::default();
+    live.add_type_id(resolve, id);
+    live.iter()
+        .filter_map(|t| {
+            let def = &resolve.types[t];
+            match (&def.kind, def.owner) {
+                (TypeDefKind::Resource, TypeOwner::Interface(owner)) => {
+                    Some((def.name.clone().unwrap_or_default(), owner))
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
